@@ -1,0 +1,993 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.2.0' }
+      - name: Write files and build
+        run: |
+          mkdir -p src/main/java/dev/noirlite src/main/resources src/main/java/dev/noirlite/mixin
+          cat > settings.gradle <<'NOIR_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'NoirLite'
+          NOIR_EOF
+          cat > build.gradle <<'NOIR_EOF'
+          plugins { id 'fabric-loom' version '1.13-SNAPSHOT' }
+          version = '1.0.0-mc1.21.10'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.10'
+              mappings 'net.fabricmc:yarn:1.21.10+build.3:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.17.3'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.138.0+1.21.10'
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+          NOIR_EOF
+          cat > gradle.properties <<'NOIR_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          NOIR_EOF
+          cat > src/main/resources/fabric.mod.json <<'NOIR_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "noirlite",
+            "version": "1.0.0",
+            "name": "NoirLite",
+            "environment": "client",
+            "mixins": ["noirlite.mixins.json"],
+            "entrypoints": { "client": ["dev.noirlite.NoirLite"] },
+            "depends": { "fabricloader": ">=0.17.0", "minecraft": "1.21.10", "java": ">=21", "fabric-api": "*" }
+          }
+          NOIR_EOF
+          cat > src/main/java/dev/noirlite/NoirLite.java <<'NOIR_EOF'
+          /*
+           * NoirLite - single-file Fabric client mod for Minecraft 1.21.10 (Yarn mappings, Java 21, Fabric API)
+           * Path: src/main/java/dev/noirlite/NoirLite.java
+           * fabric.mod.json: "environment": "client",
+           *                  "entrypoints": { "client": ["dev.noirlite.NoirLite"] }   (no "mixins")
+           * build.gradle:    mappings "net.fabricmc:yarn:1.21.10+build.3:v2"
+           *
+           * Keys: Right Shift = menu, B = mark spawner / friend, G = freecam, Left Alt = free look, N = skip radar target, H = streamer mode.
+           */
+          package dev.noirlite;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.block.BlockState;
+          import net.minecraft.block.Blocks;
+          import net.minecraft.block.PillarBlock;
+          import net.minecraft.block.entity.*;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.gui.Click;
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.client.render.RenderTickCounter;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.command.argument.EntityAnchorArgumentType;
+          import net.minecraft.enchantment.EnchantmentHelper;
+          import net.minecraft.enchantment.Enchantments;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.registry.RegistryKeys;
+          import net.minecraft.registry.tag.ItemTags;
+          import net.minecraft.sound.SoundEvents;
+          import net.minecraft.text.Text;
+          import net.minecraft.util.Identifier;
+          import net.minecraft.util.Hand;
+          import net.minecraft.util.hit.BlockHitResult;
+          import net.minecraft.util.hit.EntityHitResult;
+          import net.minecraft.util.math.*;
+          import net.minecraft.util.math.BlockPos;
+          import org.lwjgl.glfw.GLFW;
+
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.*;
+
+          public class NoirLite implements ClientModInitializer {
+              enum Mode { ALERT, LOGOUT, MINE_THEN_LOGOUT }
+              record Mark(BlockPos pos, int color, String label) {}
+
+              static boolean spawnerEsp = true, storageEsp = true, playerEsp = true, tracers = true,
+                      stashFinder = true, protect = false;
+              static Mode mode = Mode.ALERT;
+              static int stashScore = 20, protectRange = 48;
+
+              public static boolean freecam, freelook;
+              public static float camYaw, camPitch;
+              static Vec3d camPos = Vec3d.ZERO, lastCamPos = Vec3d.ZERO;
+              static KeyBinding freecamKey, freelookKey;
+              static boolean farmFinder = true, susFinder = true;
+              static int farmMin = 40, susMin = 8;
+              record Hit(int farm, int sus) {}
+              static final Map<Long, Hit> hits = new HashMap<>();
+              static final ArrayDeque<ChunkPos> queue = new ArrayDeque<>();
+
+              static boolean radar = true;
+              static KeyBinding skipKey;
+              static final Set<Long> searched = new HashSet<>(), visited = new HashSet<>();
+              static final Map<Long, Integer> bases = new HashMap<>();
+
+              static boolean chests = true, enderChests = true, hoppers = true, shulkers = true,
+                      others = false, boxFill = true, beams = true;
+              static final Map<Long, String> spawners = new HashMap<>();
+              static final Set<Long> spawnerChunks = new HashSet<>();
+
+              static boolean hidden;
+              static KeyBinding hideKey;
+
+              static final Set<String> friends = new HashSet<>(), mySpawners = new HashSet<>();
+              static final Set<String> announced = new HashSet<>();
+              static final List<Mark> marks = new ArrayList<>();
+              static final Path DIR = FabricLoader.getInstance().getConfigDir();
+              static final Path CONFIG = DIR.resolve("noirlite.properties");
+              static final Path FINDS = DIR.resolve("noirlite-finds.csv");
+
+              static KeyBinding menuKey, markKey;
+              static int ticks, protectTicks, doneTicks;
+              static boolean protecting;
+              static Object lastWorld;
+
+              @Override
+              public void onInitializeClient() {
+                  load();
+                  KeyBinding.Category category = KeyBinding.Category.create(Identifier.of("noirlite", "main"));
+                  menuKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Menu",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_RIGHT_SHIFT, category));
+                  markKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Mark spawner / friend",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_B, category));
+                  freecamKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Freecam",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, category));
+                  freelookKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Free look",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_LEFT_ALT, category));
+                  skipKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Skip target",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_N, category));
+                  hideKey = KeyBindingHelper.registerKeyBinding(new KeyBinding("Streamer mode",
+                          InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, category));
+                  ClientTickEvents.END_CLIENT_TICK.register(NoirLite::tick);
+                  HudElementRegistry.addLast(Identifier.of("noirlite", "esp"), NoirLite::render);
+              }
+
+              // ---------- logic ----------
+
+              static void tick(MinecraftClient mc) {
+                  if (mc.world != lastWorld) {
+                      lastWorld = mc.world;
+                      marks.clear();
+                      announced.clear();
+                      hits.clear();
+                      queue.clear();
+                      searched.clear();
+                      visited.clear();
+                      bases.clear();
+                      spawners.clear();
+                      spawnerChunks.clear();
+                      if (freecam) toggleFreecam(mc);
+                      freelook = false;
+                      stopProtect(mc);
+                  }
+                  if (mc.world == null || mc.player == null) return;
+
+                  while (hideKey.wasPressed()) {
+                      hidden = !hidden;
+                      if (hidden) {
+                          if (freecam) toggleFreecam(mc);
+                          freelook = false;
+                          stopProtect(mc);
+                          marks.clear();
+                          mc.inGameHud.getChatHud().clear(false); // removes find coordinates from chat
+                      } else say(mc, "Streamer mode off");
+                  }
+                  if (hidden) { // swallow the other keys, scan and alert nothing
+                      for (KeyBinding key : new KeyBinding[] {menuKey, markKey, freecamKey, freelookKey, skipKey})
+                          while (key.wasPressed()) {}
+                      return;
+                  }
+                  while (menuKey.wasPressed()) mc.setScreen(new Menu());
+                  while (markKey.wasPressed()) mark(mc);
+
+                  while (freecamKey.wasPressed()) toggleFreecam(mc);
+                  while (freelookKey.wasPressed()) toggleFreelook(mc);
+                  if (freecam) moveCamera(mc);
+                  if (++ticks % 10 == 0) scan(mc);
+                  scanBlocks(mc);
+                  Long target = nearestBase(mc);
+                  while (skipKey.wasPressed()) if (target != null) visited.add(target);
+                  for (long key : bases.keySet())
+                      if (distance(mc, key) < 24) visited.add(key);
+                  if (protecting) runProtect(mc);
+                  else if (protect && ticks % 5 == 0) watch(mc);
+              }
+
+              static void toggleFreecam(MinecraftClient mc) {
+                  freecam = !freecam;
+                  if (freecam && mc.player != null) {
+                      freelook = false;
+                      camPos = lastCamPos = mc.player.getEyePos();
+                      camYaw = mc.player.getYaw();
+                      camPitch = mc.player.getPitch();
+                  }
+                  mc.chunkCullingEnabled = !freecam;
+              }
+
+              static void toggleFreelook(MinecraftClient mc) {
+                  if (freecam) return;
+                  freelook = !freelook;
+                  camYaw = mc.player.getYaw();
+                  camPitch = mc.player.getPitch();
+              }
+
+              static void moveCamera(MinecraftClient mc) {
+                  if (mc.player.hurtTime > 0 || !mc.player.isAlive()) { // never stay away while being hit
+                      toggleFreecam(mc);
+                      say(mc, "Freecam off: you took damage");
+                      return;
+                  }
+                  lastCamPos = camPos;
+                  if (mc.currentScreen != null) return;
+                  var o = mc.options;
+                  double speed = o.sprintKey.isPressed() ? 2.0 : 0.7;
+                  Vec3d forward = Vec3d.fromPolar(0, camYaw), right = Vec3d.fromPolar(0, camYaw + 90);
+                  Vec3d move = forward.multiply(axis(o.forwardKey, o.backKey))
+                          .add(right.multiply(axis(o.rightKey, o.leftKey)))
+                          .add(0, axis(o.jumpKey, o.sneakKey), 0);
+                  camPos = camPos.add(move.multiply(speed));
+              }
+
+              static int axis(KeyBinding plus, KeyBinding minus) {
+                  return (plus.isPressed() ? 1 : 0) - (minus.isPressed() ? 1 : 0);
+              }
+
+              public static Vec3d cameraPos(float delta) {
+                  return lastCamPos.lerp(camPos, delta);
+              }
+
+              static boolean farmBlock(BlockState s) {
+                  return s.isOf(Blocks.OBSERVER) || s.isOf(Blocks.PISTON) || s.isOf(Blocks.STICKY_PISTON)
+                          || s.isOf(Blocks.REDSTONE_WIRE) || s.isOf(Blocks.REPEATER) || s.isOf(Blocks.COMPARATOR)
+                          || s.isOf(Blocks.HOPPER) || s.isOf(Blocks.FARMLAND);
+              }
+
+              static boolean susBlock(BlockState s) {
+                  return s.isOf(Blocks.DEEPSLATE) && s.get(PillarBlock.AXIS) != Direction.Axis.Y;
+              }
+
+              /** Checks a few chunks per tick so the game does not stutter. */
+              static void scanBlocks(MinecraftClient mc) {
+                  if (!farmFinder && !susFinder) return;
+                  if (queue.isEmpty() && ticks % 100 == 1) {
+                      int view = mc.options.getViewDistance().getValue();
+                      ChunkPos c = mc.player.getChunkPos();
+                      hits.keySet().removeIf(k -> Math.abs(new ChunkPos(k).x - c.x) > view
+                              || Math.abs(new ChunkPos(k).z - c.z) > view);
+                      for (int x = c.x - view; x <= c.x + view; x++)
+                          for (int z = c.z - view; z <= c.z + view; z++) {
+                              ChunkPos next = new ChunkPos(x, z);
+                              if (searched.contains(next.toLong())) queue.addLast(next);
+                              else queue.addFirst(next); // new ground first
+                          }
+                  }
+                  for (int n = 0; n < 24 && !queue.isEmpty(); n++) {
+                      ChunkPos pos = queue.poll();
+                      var chunk = mc.world.getChunkManager().getWorldChunk(pos.x, pos.z);
+                      if (chunk == null) continue;
+                      searched.add(pos.toLong());
+                      hits.remove(pos.toLong());
+                      int farm = 0, sus = 0;
+                      var sections = chunk.getSectionArray();
+                      for (var section : sections) {
+                          if (section.isEmpty() || !section.hasAny(st -> farmBlock(st) || susBlock(st))) continue;
+                          for (int i = 0; i < 4096; i++) {
+                              BlockState st = section.getBlockState(i & 15, i >> 8, (i >> 4) & 15);
+                              if (farmBlock(st)) farm++;
+                              else if (susBlock(st)) sus++;
+                          }
+                      }
+                      boolean isFarm = farmFinder && farm >= farmMin, isSus = susFinder && sus >= susMin;
+                      if (!isFarm && !isSus) continue;
+                      hits.put(pos.toLong(), new Hit(isFarm ? farm : 0, isSus ? sus : 0));
+                      BlockPos at = new BlockPos(pos.getStartX() + 8, mc.player.getBlockY(), pos.getStartZ() + 8);
+                      if (isFarm && announced.add("F" + pos.toLong())) found(mc, "FARM", at, farm);
+                      if (isSus && announced.add("U" + pos.toLong())) found(mc, "SUS", at, sus);
+                  }
+              }
+
+              static String worldKey(MinecraftClient mc) {
+                  String server = mc.getCurrentServerEntry() == null ? "local" : mc.getCurrentServerEntry().address;
+                  return server + "|" + mc.world.getRegistryKey().getValue();
+              }
+
+              static String spawnerKey(MinecraftClient mc, BlockPos p) {
+                  return worldKey(mc) + "|" + p.asLong();
+              }
+
+              static void mark(MinecraftClient mc) {
+                  if (mc.crosshairTarget instanceof EntityHitResult e && e.getEntity() instanceof PlayerEntity p) {
+                      String name = p.getName().getString();
+                      boolean added = friends.add(name);
+                      if (!added) friends.remove(name);
+                      say(mc, (added ? "Friend added: " : "Friend removed: ") + name);
+                  } else if (mc.crosshairTarget instanceof BlockHitResult b
+                          && mc.world.getBlockState(b.getBlockPos()).isOf(Blocks.SPAWNER)) {
+                      String key = spawnerKey(mc, b.getBlockPos());
+                      boolean added = mySpawners.add(key);
+                      if (!added) mySpawners.remove(key);
+                      say(mc, added ? "Spawner marked as yours" : "Spawner unmarked");
+                  }
+                  save();
+              }
+
+              static void scan(MinecraftClient mc) {
+                  marks.clear();
+                  int view = mc.options.getViewDistance().getValue();
+                  ChunkPos center = mc.player.getChunkPos();
+                  for (int cx = center.x - view; cx <= center.x + view; cx++) {
+                      for (int cz = center.z - view; cz <= center.z + view; cz++) {
+                          var chunk = mc.world.getChunkManager().getWorldChunk(cx, cz);
+                          if (chunk == null) continue;
+                          int score = 0;
+                          BlockPos sample = null;
+                          for (BlockEntity be : chunk.getBlockEntities().values()) {
+                              BlockPos p = be.getPos();
+                              if (be instanceof MobSpawnerBlockEntity || be instanceof TrialSpawnerBlockEntity) {
+                                  boolean mine = mySpawners.contains(spawnerKey(mc, p));
+                                  String mob = "Spawner";
+                                  if (be instanceof TrialSpawnerBlockEntity) mob = "Trial spawner";
+                                  else if (be instanceof MobSpawnerBlockEntity spawner) {
+                                      var entity = spawner.getLogic().getRenderedEntity(mc.world, p);
+                                      if (entity != null) mob = entity.getType().getName().getString() + " spawner";
+                                  }
+                                  if (spawnerEsp) marks.add(new Mark(p, mine ? 0xFF55FF55 : 0xFFFF3355, mob));
+                                  if (!mine) {
+                                      spawners.put(p.asLong(), mob);
+                                      spawnerChunks.add(ChunkPos.toLong(cx, cz));
+                                  }
+                                  if (!mine && announced.add("S" + p.asLong())) found(mc, "SPAWNER", p, 1);
+                                  continue;
+                              }
+                              int value = 0, color = 0;
+                              boolean show = others;
+                              if (be instanceof ShulkerBoxBlockEntity) { value = 5; color = 0xFFFF55DD; show = shulkers; }
+                              else if (be instanceof EnderChestBlockEntity) { value = 3; color = 0xFF22DDBB; show = enderChests; }
+                              else if (be instanceof ChestBlockEntity) { value = 2; color = 0xFFFFAA00; show = chests; }
+                              else if (be instanceof BarrelBlockEntity) { value = 2; color = 0xFFBB8844; }
+                              else if (be instanceof HopperBlockEntity) { value = 1; color = 0xFF5599FF; show = hoppers; }
+                              else if (be instanceof AbstractFurnaceBlockEntity
+                                      || be instanceof DispenserBlockEntity) { value = 1; color = 0xFF999999; }
+                              if (value == 0) continue;
+                              score += value;
+                              sample = p;
+                              if (storageEsp && show) marks.add(new Mark(p, color, null));
+                          }
+                          if (stashFinder && score >= stashScore
+                                  && announced.add("T" + ChunkPos.toLong(cx, cz))) found(mc, "STASH", sample, score);
+                      }
+                  }
+                  marks.sort(Comparator.comparingDouble((Mark m) -> m.pos().getSquaredDistance(mc.player.getBlockPos())));
+              }
+
+              static void found(MinecraftClient mc, String type, BlockPos p, int score) {
+                  say(mc, type + " at " + p.toShortString() + (type.equals("SPAWNER") ? "" : " (score " + score + ")"));
+                  mc.player.playSound(SoundEvents.BLOCK_NOTE_BLOCK_PLING.value(), 1f, 1.5f);
+                  int weight = type.equals("SPAWNER") ? 30 : type.equals("FARM") ? score / 2 : score;
+                  bases.merge(ChunkPos.toLong(p.getX() >> 4, p.getZ() >> 4), weight, Integer::sum);
+                  String line = type + "," + worldKey(mc) + "," + p.getX() + "," + p.getY() + "," + p.getZ() + "," + score + "\n";
+                  try {
+                      Files.writeString(FINDS, line, StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                  } catch (IOException e) {
+                      say(mc, "Could not write finds file");
+                  }
+              }
+
+              // ---------- spawner protect ----------
+
+              static List<BlockPos> ownedNearby(MinecraftClient mc, double range) {
+                  List<BlockPos> list = new ArrayList<>();
+                  String prefix = worldKey(mc) + "|";
+                  for (String key : mySpawners) {
+                      if (!key.startsWith(prefix)) continue;
+                      BlockPos p = BlockPos.fromLong(Long.parseLong(key.substring(prefix.length())));
+                      if (mc.player.getEyePos().distanceTo(p.toCenterPos()) <= range
+                              && mc.world.getBlockState(p).isOf(Blocks.SPAWNER)) list.add(p);
+                  }
+                  return list;
+              }
+
+              static void watch(MinecraftClient mc) {
+                  if (ownedNearby(mc, 32).isEmpty()) return;
+                  for (PlayerEntity p : mc.world.getPlayers()) {
+                      String name = p.getName().getString();
+                      if (p == mc.player || p.isSpectator() || friends.contains(name)
+                              || mc.player.distanceTo(p) > protectRange) continue;
+                      say(mc, "INTRUDER " + name + " at " + p.getBlockPos().toShortString());
+                      mc.player.playSound(SoundEvents.BLOCK_BELL_USE, 1f, 1f);
+                      if (mode == Mode.ALERT) return;
+                      if (mode == Mode.LOGOUT || !equipSilkPickaxe(mc)) {
+                          logout(mc, name);
+                          return;
+                      }
+                      if (freecam) toggleFreecam(mc);
+                      freelook = false;
+                      protecting = true;
+                      protectTicks = doneTicks = 0;
+                      // An open screen stops vanilla from cancelling our mining each tick.
+                      mc.setScreen(new ProtectScreen());
+                      mc.options.sneakKey.setPressed(true);
+                      return;
+                  }
+              }
+
+              static boolean equipSilkPickaxe(MinecraftClient mc) {
+                  var silk = mc.world.getRegistryManager().getOrThrow(RegistryKeys.ENCHANTMENT).getOrThrow(Enchantments.SILK_TOUCH);
+                  for (int slot = 0; slot < 9; slot++) {
+                      ItemStack stack = mc.player.getInventory().getStack(slot);
+                      if (stack.isIn(ItemTags.PICKAXES) && EnchantmentHelper.getLevel(silk, stack) > 0) {
+                          mc.player.getInventory().setSelectedSlot(slot);
+                          return true;
+                      }
+                  }
+                  say(mc, "No Silk Touch pickaxe in hotbar");
+                  return false;
+              }
+
+              static void runProtect(MinecraftClient mc) {
+                  if (!(mc.currentScreen instanceof ProtectScreen)) { // Esc = cancel
+                      stopProtect(mc);
+                      protect = false;
+                      say(mc, "Protect cancelled and turned off");
+                      return;
+                  }
+                  if (++protectTicks < 5) return; // let the server see the sneak first
+                  List<BlockPos> targets = ownedNearby(mc, mc.player.getBlockInteractionRange());
+                  if (!targets.isEmpty() && protectTicks < 600) {
+                      BlockPos p = targets.stream()
+                              .min(Comparator.comparingDouble(t -> t.toCenterPos().distanceTo(mc.player.getEyePos())))
+                              .get();
+                      mc.player.lookAt(EntityAnchorArgumentType.EntityAnchor.EYES, p.toCenterPos());
+                      mc.interactionManager.updateBlockBreakingProgress(p, Direction.UP);
+                      mc.player.swingHand(Hand.MAIN_HAND);
+                      doneTicks = 0;
+                  } else if (++doneTicks > 40) { // 2 s to pick up drops
+                      stopProtect(mc);
+                      logout(mc, "intruder");
+                  }
+              }
+
+              static void stopProtect(MinecraftClient mc) {
+                  if (!protecting) return;
+                  protecting = false;
+                  mc.options.sneakKey.setPressed(false);
+                  if (mc.currentScreen instanceof ProtectScreen) mc.setScreen(null);
+              }
+
+              static void logout(MinecraftClient mc, String why) {
+                  protect = false; // no logout loop after rejoining
+                  mc.getNetworkHandler().getConnection().disconnect(Text.literal("Spawner protect: " + why));
+              }
+
+              static void say(MinecraftClient mc, String msg) {
+                  if (mc.player != null) mc.player.sendMessage(Text.literal("§8[§dNoir§8] §f" + msg), false);
+              }
+
+              // ---------- radar ----------
+
+              static double distance(MinecraftClient mc, long key) {
+                  ChunkPos c = new ChunkPos(key);
+                  return Math.hypot(c.getStartX() + 8 - mc.player.getX(), c.getStartZ() + 8 - mc.player.getZ());
+              }
+
+              static Long nearestBase(MinecraftClient mc) {
+                  return bases.keySet().stream().filter(k -> !visited.contains(k))
+                          .min(Comparator.comparingDouble(k -> distance(mc, k))).orElse(null);
+              }
+
+              /** North is up. Grey = searched, yellow to red = finds by strength. */
+              static void drawRadar(DrawContext g, MinecraftClient mc) {
+                  int size = 99, x = g.getScaledWindowWidth() - size - 6, y = 6;
+                  g.fill(x - 1, y - 1, x + size + 1, y + size + 1, 0xC0101016);
+                  ChunkPos me = mc.player.getChunkPos();
+                  for (int dx = -16; dx <= 16; dx++) {
+                      for (int dz = -16; dz <= 16; dz++) {
+                          long key = ChunkPos.toLong(me.x + dx, me.z + dz);
+                          Integer score = bases.get(key);
+                          if (score == null && !searched.contains(key)) continue;
+                          int color = score == null ? 0x60888888
+                                  : score >= 60 ? 0xFFFF2222 : score >= 30 ? 0xFFFF9922 : 0xFFFFEE33;
+                          if (spawnerChunks.contains(key)) color = 0xFFFF33FF;
+                          int px = x + (dx + 16) * 3, py = y + (dz + 16) * 3;
+                          g.fill(px, py, px + 3, py + 3, color);
+                      }
+                  }
+                  double yaw = Math.toRadians(mc.player.getYaw());
+                  int cx = x + 49, cy = y + 49;
+                  line(g, cx, cy, cx - Math.sin(yaw) * 10, cy + Math.cos(yaw) * 10, 0xFFFFFFFF);
+                  g.fill(cx - 1, cy - 1, cx + 2, cy + 2, 0xFF33FFFF);
+
+                  Long target = nearestBase(mc);
+                  if (target == null) return;
+                  ChunkPos t = new ChunkPos(target);
+                  int tx = t.getStartX() + 8, tz = t.getStartZ() + 8;
+                  float turn = MathHelper.wrapDegrees((float) Math.toDegrees(
+                          Math.atan2(-(tx - mc.player.getX()), tz - mc.player.getZ())) - mc.player.getYaw());
+                  String way = Math.abs(turn) < 10 ? "ahead" : (turn > 0 ? "right " : "left ") + Math.round(Math.abs(turn));
+                  String[] text = {Math.round(distance(mc, target)) + "m " + way, tx + ", " + tz};
+                  for (int i = 0; i < text.length; i++)
+                      g.drawCenteredTextWithShadow(mc.textRenderer, text[i], cx, y + size + 4 + i * 10, 0xFFFFFFFF);
+              }
+
+              // ---------- ESP (drawn on the HUD, so it shows through walls) ----------
+
+              static void render(DrawContext g, RenderTickCounter counter) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (hidden || mc.world == null || mc.player == null) return;
+                  if (radar) drawRadar(g, mc);
+                  Camera cam = mc.gameRenderer.getCamera();
+                  View view = new View(cam.getPos(),
+                          Vec3d.fromPolar(cam.getPitch(), cam.getYaw()),
+                          Vec3d.fromPolar(0, cam.getYaw() + 90),
+                          g.getScaledWindowWidth(), g.getScaledWindowHeight(),
+                          g.getScaledWindowHeight() / 2.0
+                                  / Math.tan(Math.toRadians(mc.options.getFov().getValue()) / 2));
+
+                  for (var entry : hits.entrySet()) {
+                      ChunkPos pos = new ChunkPos(entry.getKey());
+                      double y = mc.player.getY();
+                      box(g, view, new Box(pos.getStartX(), y, pos.getStartZ(),
+                              pos.getStartX() + 16, y + 0.2, pos.getStartZ() + 16),
+                              entry.getValue().sus() > 0 ? 0xFFFF2222 : 0xFFDDFF33);
+                  }
+                  int drawn = 0, traced = 0;
+                  for (Mark mark : marks) {
+                      boolean spawner = mark.label() != null;
+                      if (!spawner && ++drawn > 250) continue;
+                      BlockPos p = mark.pos();
+                      Box box = new Box(p);
+                      if (mark.color() == 0xFFFFAA00 || mark.color() == 0xFF22DDBB)
+                          box = new Box(p.getX() + 0.06, p.getY(), p.getZ() + 0.06,
+                                  p.getX() + 0.94, p.getY() + 0.88, p.getZ() + 0.94);
+                      if (boxFill) fill(g, view, box, mark.color());
+                      box(g, view, box, mark.color());
+                      if (tracers && spawner && mark.color() == 0xFFFF3355 && traced++ < 3)
+                          tracer(g, view, box.getCenter(), mark.color());
+                  }
+                  for (var entry : spawners.entrySet()) { // remembered even after you fly away
+                      BlockPos p = BlockPos.fromLong(entry.getKey());
+                      Vec3d base = p.toCenterPos();
+                      if (beams) edge(g, view, view.local(base), view.local(base.add(0, 80, 0)), 0xFFFF3355);
+                      Vec3d top = view.local(base.add(0, 1.2, 0));
+                      if (spawnerEsp && top.z > NEAR)
+                          g.drawCenteredTextWithShadow(mc.textRenderer, entry.getValue() + " "
+                                  + Math.round(Math.sqrt(p.getSquaredDistance(mc.player.getBlockPos()))) + "m",
+                                  (int) view.sx(top), (int) view.sy(top), 0xFFFF7788);
+                  }
+                  if (playerEsp) {
+                      float delta = counter.getTickProgress(true);
+                      for (PlayerEntity p : mc.world.getPlayers()) {
+                          if (p == mc.player) continue;
+                          int color = friends.contains(p.getName().getString()) ? 0xFF55FF55 : 0xFF33BBFF;
+                          Box box = p.getBoundingBox()
+                                  .offset(p.getLerpedPos(delta).subtract(p.getX(), p.getY(), p.getZ()));
+                          box(g, view, box, color);
+                          if (tracers) tracer(g, view, box.getCenter(), color);
+                          Vec3d top = view.local(new Vec3d(box.getCenter().x, box.maxY + 0.4, box.getCenter().z));
+                          if (top.z > NEAR) {
+                              String label = p.getName().getString() + "  " + Math.round(p.getHealth()) + " hp  "
+                                      + Math.round(mc.player.distanceTo(p)) + "m";
+                              g.drawCenteredTextWithShadow(mc.textRenderer, label,
+                                      (int) view.sx(top), (int) view.sy(top) - 9, color);
+                              if (!p.getMainHandStack().isEmpty())
+                                  g.drawCenteredTextWithShadow(mc.textRenderer, p.getMainHandStack().getName().getString(),
+                                          (int) view.sx(top), (int) view.sy(top), 0xFFDDDDDD);
+                          }
+                      }
+                  }
+              }
+
+              record View(Vec3d pos, Vec3d forward, Vec3d right, int w, int h, double focal) {
+                  /** World position to camera space: x right, y up, z forward. */
+                  Vec3d local(Vec3d world) {
+                      Vec3d d = world.subtract(pos);
+                      return new Vec3d(d.dotProduct(right), d.dotProduct(right.crossProduct(forward)),
+                              d.dotProduct(forward));
+                  }
+
+                  double sx(Vec3d v) { return w / 2.0 + v.x / v.z * focal; }
+                  double sy(Vec3d v) { return h / 2.0 - v.y / v.z * focal; }
+              }
+
+              static final double NEAR = 0.1;
+
+              static void edge(DrawContext g, View view, Vec3d a, Vec3d b, int color) {
+                  if (a.z < NEAR && b.z < NEAR) return;
+                  if (a.z < NEAR) a = a.lerp(b, (NEAR - a.z) / (b.z - a.z));
+                  if (b.z < NEAR) b = b.lerp(a, (NEAR - b.z) / (a.z - b.z));
+                  line(g, view.sx(a), view.sy(a), view.sx(b), view.sy(b), color);
+              }
+
+              static void tracer(DrawContext g, View view, Vec3d target, int color) {
+                  Vec3d v = view.local(target);
+                  double x, y;
+                  if (v.z >= NEAR) {
+                      x = view.sx(v);
+                      y = view.sy(v);
+                  } else { // behind the camera: point toward the side it is on
+                      double len = Math.max(Math.hypot(v.x, v.y), 0.001);
+                      x = view.w() / 2.0 + v.x / len * view.w();
+                      y = view.h() / 2.0 - v.y / len * view.w();
+                  }
+                  line(g, view.w() / 2.0, view.h() / 2.0, x, y, color);
+              }
+
+              static void line(DrawContext g, double x1, double y1, double x2, double y2, int color) {
+                  double dx = x2 - x1, dy = y2 - y1;
+                  int length = (int) Math.min(Math.round(Math.hypot(dx, dy)), 20000);
+                  g.getMatrices().pushMatrix();
+                  g.getMatrices().translate((float) x1, (float) y1);
+                  g.getMatrices().rotate((float) Math.atan2(dy, dx));
+                  g.fill(0, 0, length, 1, color);
+                  g.getMatrices().popMatrix();
+              }
+
+              /** Faint tint over the block's on-screen area. */
+              static void fill(DrawContext g, View view, Box b, int color) {
+                  double x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
+                  for (int i = 0; i < 8; i++) {
+                      Vec3d v = view.local(new Vec3d((i & 1) == 0 ? b.minX : b.maxX,
+                              (i & 2) == 0 ? b.minY : b.maxY, (i & 4) == 0 ? b.minZ : b.maxZ));
+                      if (v.z < NEAR) return;
+                      x1 = Math.min(x1, view.sx(v));
+                      x2 = Math.max(x2, view.sx(v));
+                      y1 = Math.min(y1, view.sy(v));
+                      y2 = Math.max(y2, view.sy(v));
+                  }
+                  if (x2 - x1 < view.w() / 3.0)
+                      g.fill((int) x1, (int) y1, (int) x2, (int) y2, (color & 0x00FFFFFF) | 0x30000000);
+              }
+
+              static void box(DrawContext g, View view, Box x, int color) {
+                  Vec3d[] v = new Vec3d[8];
+                  for (int i = 0; i < 8; i++) {
+                      v[i] = view.local(new Vec3d((i & 1) == 0 ? x.minX : x.maxX,
+                              (i & 2) == 0 ? x.minY : x.maxY,
+                              (i & 4) == 0 ? x.minZ : x.maxZ));
+                  }
+                  for (int i = 0; i < 8; i++)
+                      for (int bit = 1; bit <= 4; bit <<= 1)
+                          if ((i & bit) == 0) edge(g, view, v[i], v[i | bit], color);
+              }
+
+              // ---------- GUI ----------
+
+              record Module(String name, java.util.function.BooleanSupplier on,
+                            java.util.function.Supplier<String> value, Runnable left, Runnable right, String help) {}
+
+              static class Window {
+                  final String title;
+                  final List<Module> modules = new ArrayList<>();
+                  int x, y = 20;
+                  boolean open = true;
+
+                  Window(String title, int x) { this.title = title; this.x = x; }
+
+                  void add(String name, java.util.function.BooleanSupplier on, Runnable left, String help) {
+                      modules.add(new Module(name, on, () -> "", left, null, help));
+                  }
+              }
+
+              static final List<Window> windows = new ArrayList<>();
+
+              static void buildWindows() {
+                  if (!windows.isEmpty()) return;
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  Window render = new Window("Render", 6), find = new Window("Finders", 122),
+                          move = new Window("Camera", 238), guard = new Window("Protect", 354);
+                  render.add("Player ESP", () -> playerEsp, () -> playerEsp = !playerEsp, "Boxes, names and health");
+                  render.add("Spawner ESP", () -> spawnerEsp, () -> spawnerEsp = !spawnerEsp, "Red = not yours");
+                  render.add("Storage ESP", () -> storageEsp, () -> storageEsp = !storageEsp, "Chests, shulkers, barrels");
+                  render.add("Tracers", () -> tracers, () -> tracers = !tracers, "Lines to players and spawners");
+                  render.add("Spawner Beams", () -> beams, () -> beams = !beams, "Tall line over found spawners");
+                  Window storage = new Window("Storage", 6);
+                  storage.y = 130;
+                  storage.add("Chests", () -> chests, () -> chests = !chests, "Orange");
+                  storage.add("Ender Chests", () -> enderChests, () -> enderChests = !enderChests, "Teal");
+                  storage.add("Hoppers", () -> hoppers, () -> hoppers = !hoppers, "Blue");
+                  storage.add("Shulkers", () -> shulkers, () -> shulkers = !shulkers, "Pink");
+                  storage.add("Others", () -> others, () -> others = !others, "Barrels, furnaces, droppers");
+                  storage.add("Box Fill", () -> boxFill, () -> boxFill = !boxFill, "Tinted boxes");
+                  windows.add(storage);
+                  find.modules.add(new Module("Stash", () -> stashFinder, () -> "" + stashScore,
+                          () -> stashFinder = !stashFinder,
+                          () -> stashScore = stashScore >= 80 ? 10 : stashScore + 10, "Right-click: minimum score"));
+                  find.modules.add(new Module("Farms", () -> farmFinder, () -> "" + farmMin,
+                          () -> farmFinder = !farmFinder,
+                          () -> farmMin = farmMin >= 160 ? 20 : farmMin + 20, "Right-click: minimum blocks"));
+                  find.modules.add(new Module("Sus Chunks", () -> susFinder, () -> "" + susMin,
+                          () -> susFinder = !susFinder,
+                          () -> susMin = susMin >= 32 ? 4 : susMin + 4, "Right-click: minimum blocks"));
+                  find.add("Radar", () -> radar, () -> radar = !radar, "Map of searched chunks and finds");
+                  move.add("Freecam", () -> freecam, () -> toggleFreecam(mc), "Key: G");
+                  move.add("Free Look", () -> freelook, () -> toggleFreelook(mc), "Key: Left Alt");
+                  guard.modules.add(new Module("Spawner", () -> protect,
+                          () -> mode == Mode.MINE_THEN_LOGOUT ? "MINE" : mode.name(), () -> protect = !protect,
+                          () -> mode = Mode.values()[(mode.ordinal() + 1) % 3], "Right-click: action"));
+                  guard.modules.add(new Module("Range", () -> false, () -> "" + protectRange,
+                          () -> protectRange = protectRange >= 128 ? 16 : protectRange + 16, null, "Click to change"));
+                  windows.addAll(List.of(render, find, move, guard));
+              }
+
+              static class Menu extends Screen {
+                  static final int W = 112, H = 15;
+                  Window dragging;
+                  int grabX, grabY;
+
+                  Menu() {
+                      super(Text.literal("NoirLite"));
+                      buildWindows();
+                  }
+
+                  @Override
+                  public void renderBackground(DrawContext g, int mx, int my, float delta) {
+                      g.fill(0, 0, width, height, 0x90000000);
+                  }
+
+                  @Override
+                  public void render(DrawContext g, int mx, int my, float delta) {
+                      super.render(g, mx, my, delta);
+                      String help = null;
+                      for (Window w : windows) {
+                          g.fill(w.x, w.y, w.x + W, w.y + H + 2, 0xFF7B3FD0);
+                          g.drawCenteredTextWithShadow(textRenderer, w.title, w.x + W / 2, w.y + 5, 0xFFFFFFFF);
+                          if (!w.open) continue;
+                          int y = w.y + H + 2;
+                          for (Module m : w.modules) {
+                              boolean hover = mx >= w.x && mx < w.x + W && my >= y && my < y + H;
+                              boolean on = m.on().getAsBoolean();
+                              g.fill(w.x, y, w.x + W, y + H, hover ? 0xF02E2640 : 0xF014141C);
+                              if (on) g.fill(w.x, y, w.x + 2, y + H, 0xFFB070FF);
+                              g.drawTextWithShadow(textRenderer, m.name(), w.x + 6, y + 4, on ? 0xFFFFFFFF : 0xFF9999A8);
+                              String value = m.value().get();
+                              g.drawTextWithShadow(textRenderer, value,
+                                      w.x + W - 4 - textRenderer.getWidth(value), y + 4, 0xFFB070FF);
+                              if (hover) help = m.help();
+                              y += H;
+                          }
+                      }
+                      g.drawCenteredTextWithShadow(textRenderer,
+                              help != null ? help : "Drag headers to move, right-click a header to fold",
+                              width / 2, height - 14, 0xFFCCCCCC);
+                  }
+
+                  @Override
+                  public boolean mouseClicked(Click click, boolean doubled) {
+                      double mx = click.x(), my = click.y();
+                      for (int i = windows.size() - 1; i >= 0; i--) {
+                          Window w = windows.get(i);
+                          if (mx < w.x || mx >= w.x + W || my < w.y) continue;
+                          if (my < w.y + H + 2) {
+                              if (click.button() == 1) w.open = !w.open;
+                              else {
+                                  dragging = w;
+                                  grabX = (int) mx - w.x;
+                                  grabY = (int) my - w.y;
+                              }
+                              return true;
+                          }
+                          int row = (int) (my - w.y - H - 2) / H;
+                          if (!w.open || row >= w.modules.size()) continue;
+                          Module m = w.modules.get(row);
+                          Runnable action = click.button() == 1 ? m.right() : m.left();
+                          if (action != null) {
+                              action.run();
+                              save();
+                              hits.clear();
+                              queue.clear();
+                              scan(client);
+                          }
+                          return true;
+                      }
+                      return false;
+                  }
+
+                  @Override
+                  public boolean mouseDragged(Click click, double dx, double dy) {
+                      if (dragging == null) return false;
+                      dragging.x = MathHelper.clamp((int) click.x() - grabX, 0, width - W);
+                      dragging.y = MathHelper.clamp((int) click.y() - grabY, 0, height - H);
+                      return true;
+                  }
+
+                  @Override
+                  public boolean mouseReleased(Click click) {
+                      dragging = null;
+                      return false;
+                  }
+
+                  @Override
+                  public boolean shouldPause() { return false; }
+              }
+
+              static class ProtectScreen extends Screen {
+                  ProtectScreen() { super(Text.literal("Protecting")); }
+
+                  @Override
+                  public void renderBackground(DrawContext g, int mx, int my, float delta) {}
+
+                  @Override
+                  public void render(DrawContext g, int mx, int my, float delta) {
+                      g.drawCenteredTextWithShadow(textRenderer, "Collecting spawners - Esc to cancel",
+                              width / 2, 20, 0xFFFF5555);
+                  }
+
+                  @Override
+                  public boolean shouldPause() { return false; }
+              }
+
+              // ---------- config ----------
+
+              static void save() {
+                  Properties p = new Properties();
+                  p.setProperty("spawnerEsp", "" + spawnerEsp);
+                  p.setProperty("storageEsp", "" + storageEsp);
+                  p.setProperty("playerEsp", "" + playerEsp);
+                  p.setProperty("tracers", "" + tracers);
+                  p.setProperty("stashFinder", "" + stashFinder);
+                  p.setProperty("stashScore", "" + stashScore);
+                  p.setProperty("mode", mode.name());
+                  p.setProperty("chests", "" + chests);
+                  p.setProperty("enderChests", "" + enderChests);
+                  p.setProperty("hoppers", "" + hoppers);
+                  p.setProperty("shulkers", "" + shulkers);
+                  p.setProperty("others", "" + others);
+                  p.setProperty("boxFill", "" + boxFill);
+                  p.setProperty("beams", "" + beams);
+                  p.setProperty("radar", "" + radar);
+                  p.setProperty("farmFinder", "" + farmFinder);
+                  p.setProperty("susFinder", "" + susFinder);
+                  p.setProperty("farmMin", "" + farmMin);
+                  p.setProperty("susMin", "" + susMin);
+                  p.setProperty("protectRange", "" + protectRange);
+                  p.setProperty("friends", String.join(";", friends));
+                  p.setProperty("spawners", String.join(";", mySpawners));
+                  try (Writer w = Files.newBufferedWriter(CONFIG)) {
+                      p.store(w, "NoirLite");
+                  } catch (IOException e) {
+                      System.err.println("NoirLite: config save failed: " + e);
+                  }
+              }
+
+              static void load() {
+                  if (!Files.exists(CONFIG)) return;
+                  Properties p = new Properties();
+                  try (Reader r = Files.newBufferedReader(CONFIG)) {
+                      p.load(r);
+                      spawnerEsp = Boolean.parseBoolean(p.getProperty("spawnerEsp", "true"));
+                      storageEsp = Boolean.parseBoolean(p.getProperty("storageEsp", "true"));
+                      playerEsp = Boolean.parseBoolean(p.getProperty("playerEsp", "true"));
+                      tracers = Boolean.parseBoolean(p.getProperty("tracers", "true"));
+                      stashFinder = Boolean.parseBoolean(p.getProperty("stashFinder", "true"));
+                      stashScore = Integer.parseInt(p.getProperty("stashScore", "20"));
+                      mode = Mode.valueOf(p.getProperty("mode", "ALERT"));
+                      farmFinder = Boolean.parseBoolean(p.getProperty("farmFinder", "true"));
+                      susFinder = Boolean.parseBoolean(p.getProperty("susFinder", "true"));
+                      farmMin = Integer.parseInt(p.getProperty("farmMin", "40"));
+                      susMin = Integer.parseInt(p.getProperty("susMin", "8"));
+                      radar = Boolean.parseBoolean(p.getProperty("radar", "true"));
+                      chests = Boolean.parseBoolean(p.getProperty("chests", "true"));
+                      enderChests = Boolean.parseBoolean(p.getProperty("enderChests", "true"));
+                      hoppers = Boolean.parseBoolean(p.getProperty("hoppers", "true"));
+                      shulkers = Boolean.parseBoolean(p.getProperty("shulkers", "true"));
+                      others = Boolean.parseBoolean(p.getProperty("others", "false"));
+                      boxFill = Boolean.parseBoolean(p.getProperty("boxFill", "true"));
+                      beams = Boolean.parseBoolean(p.getProperty("beams", "true"));
+                      protectRange = Integer.parseInt(p.getProperty("protectRange", "48"));
+                      for (String s : p.getProperty("friends", "").split(";")) if (!s.isEmpty()) friends.add(s);
+                      for (String s : p.getProperty("spawners", "").split(";")) if (!s.isEmpty()) mySpawners.add(s);
+                  } catch (IOException | IllegalArgumentException e) {
+                      System.err.println("NoirLite: config load failed: " + e);
+                  }
+              }
+          }
+          NOIR_EOF
+          cat > src/main/java/dev/noirlite/mixin/CameraMixin.java <<'NOIR_EOF'
+          package dev.noirlite.mixin;
+
+          import dev.noirlite.NoirLite;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.Camera;
+          import net.minecraft.util.math.Vec3d;
+          import org.spongepowered.asm.mixin.*;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Camera.class)
+          public abstract class CameraMixin {
+              @Shadow private boolean thirdPerson;
+              @Shadow protected abstract void setPos(Vec3d pos);
+              @Shadow protected abstract void setRotation(float yaw, float pitch);
+
+              @Inject(method = "update", at = @At("TAIL"))
+              private void noirlite$update(CallbackInfo ci) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null || !(NoirLite.freecam || NoirLite.freelook)) return;
+                  float delta = mc.getRenderTickCounter().getTickProgress(true);
+                  setRotation(NoirLite.camYaw, NoirLite.camPitch);
+                  setPos(NoirLite.freecam ? NoirLite.cameraPos(delta)
+                          : mc.player.getCameraPosVec(delta)
+                                  .subtract(Vec3d.fromPolar(NoirLite.camPitch, NoirLite.camYaw).multiply(4)));
+                  thirdPerson = true;
+              }
+          }
+          NOIR_EOF
+          cat > src/main/java/dev/noirlite/mixin/KeyboardInputMixin.java <<'NOIR_EOF'
+          package dev.noirlite.mixin;
+
+          import dev.noirlite.NoirLite;
+          import net.minecraft.client.input.Input;
+          import net.minecraft.client.input.KeyboardInput;
+          import net.minecraft.util.PlayerInput;
+          import net.minecraft.util.math.Vec2f;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(KeyboardInput.class)
+          public class KeyboardInputMixin extends Input {
+              @Inject(method = "tick", at = @At("TAIL"))
+              private void noirlite$hold(CallbackInfo ci) {
+                  if (!NoirLite.freecam) return;
+                  playerInput = PlayerInput.DEFAULT;
+                  movementVector = Vec2f.ZERO;
+              }
+          }
+          NOIR_EOF
+          cat > src/main/java/dev/noirlite/mixin/EntityMixin.java <<'NOIR_EOF'
+          package dev.noirlite.mixin;
+
+          import dev.noirlite.NoirLite;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.util.math.MathHelper;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.*;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(Entity.class)
+          public class EntityMixin {
+              @Inject(method = "changeLookDirection", at = @At("HEAD"), cancellable = true)
+              private void noirlite$look(double dx, double dy, CallbackInfo ci) {
+                  if ((Object) this != MinecraftClient.getInstance().player
+                          || !(NoirLite.freecam || NoirLite.freelook)) return;
+                  NoirLite.camYaw += (float) dx * 0.15f;
+                  NoirLite.camPitch = MathHelper.clamp(NoirLite.camPitch + (float) dy * 0.15f, -90, 90);
+                  ci.cancel();
+              }
+          }
+          NOIR_EOF
+          cat > src/main/resources/noirlite.mixins.json <<'NOIR_EOF'
+          {
+            "required": true,
+            "package": "dev.noirlite.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["CameraMixin", "EntityMixin", "KeyboardInputMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          NOIR_EOF
+          gradle build
+      - uses: actions/upload-artifact@v4
+        with: { name: NoirLite, path: build/libs/*.jar }
